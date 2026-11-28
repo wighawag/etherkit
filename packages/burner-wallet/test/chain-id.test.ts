@@ -40,6 +40,8 @@ function createSerialNode(chainId = '0x7a69') {
 					return Promise.reject(new Error('node not up yet'));
 				}
 				return Promise.resolve(chainId);
+			case 'hardhat_impersonateAccount':
+				return Promise.resolve(true);
 			case 'eth_call':
 				return new Promise<unknown>((resolve) => {
 					release = () => resolve('0x');
@@ -170,5 +172,78 @@ describe('eth_chainId is answered from memory', () => {
 
 		serial.release();
 		await busy;
+	});
+});
+
+describe('the impersonation setup runs at load, not inside connect', () => {
+	const IMPERSONATED = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045' as const;
+	const TEST_MNEMONIC =
+		'test test test test test test test test test test test junk';
+
+	beforeEach(() => {
+		for (const key of Object.keys(store)) {
+			delete store[key];
+		}
+	});
+
+	it('impersonates at load, so eth_accounts answers at once while the node is busy', async () => {
+		store['burner-wallet:mnemonic'] = TEST_MNEMONIC;
+		const serial = createSerialNode();
+		const {provider} = createBurnerWalletProvider({
+			nodeURL: serial.node,
+			impersonateAddresses: [IMPERSONATED],
+		});
+
+		// Nobody asked for accounts, and the node was still asked to impersonate.
+		await vi.waitFor(() =>
+			expect(serial.calls).toContain('hardhat_impersonateAccount'),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const busy = serial.hold();
+		const accounts = await within(
+			provider.request({method: 'eth_accounts'}) as Promise<string[]>,
+			50,
+		);
+		expect(accounts).not.toBe('pending');
+		expect((accounts as string[]).map((a) => a.toLowerCase())).toContain(
+			IMPERSONATED.toLowerCase(),
+		);
+
+		serial.release();
+		await busy;
+	});
+
+	it('does not impersonate against a node that has not answered yet', async () => {
+		// The wrapper remembers a failed impersonation for the life of the
+		// provider, so warming up against a node that is down would lose the
+		// impersonated account until a reload.
+		const serial = createSerialNode();
+		serial.failNextChainId();
+		const {provider} = createBurnerWalletProvider({
+			nodeURL: serial.node,
+			impersonateAddresses: [IMPERSONATED],
+		});
+		await vi.waitFor(() =>
+			expect(serial.calls.filter((m) => m === 'eth_chainId')).toHaveLength(1),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(serial.calls).not.toContain('hardhat_impersonateAccount');
+
+		// The app's own request still gets the impersonated account.
+		const accounts = (await provider.request({
+			method: 'eth_requestAccounts',
+		})) as string[];
+		expect(accounts.map((a) => a.toLowerCase())).toContain(
+			IMPERSONATED.toLowerCase(),
+		);
+	});
+
+	it('does nothing at load without impersonation', async () => {
+		const serial = createSerialNode();
+		createBurnerWalletProvider({nodeURL: serial.node});
+		await vi.waitFor(() => expect(serial.calls).toContain('eth_chainId'));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(serial.calls).toEqual(['eth_chainId']);
 	});
 });

@@ -214,6 +214,31 @@ export function createBurnerWalletProvider(
 		return chainIdPromise;
 	}
 
+	/**
+	 * Run the signing provider's one-time setup NOW, rather than inside the
+	 * first `eth_accounts` an app sends.
+	 *
+	 * With `impersonateAddresses`, the wrapper's first account request asks the
+	 * node to impersonate each listed address, and waits for it. Left to the
+	 * app's connect, that request queued behind whatever the node was doing (a
+	 * dev chain serves one request at a time), exactly as `eth_chainId` did.
+	 * Done here it runs at page load, before any heavy read, and the app's
+	 * `eth_accounts` finds it settled.
+	 *
+	 * ONLY ONCE THE NODE HAS ANSWERED, because the wrapper remembers a failed
+	 * impersonation for the life of the provider: warming up against a node
+	 * that is not up yet would lose the impersonated accounts until a reload,
+	 * where waiting for the app's first request would not.
+	 */
+	function warmUp(target: EIP1193AccountsProvider): void {
+		if (!impersonateAddresses || impersonateAddresses.length === 0) return;
+		nodeChainId()
+			.then(() => target.request({method: 'eth_accounts'}))
+			.catch(() => {
+				// The node is not answering: the app's own request does the setup.
+			});
+	}
+
 	// ==================== Address Ordering ====================
 	/**
 	 * Reorder addresses so selectedAddress is first.
@@ -240,6 +265,7 @@ export function createBurnerWalletProvider(
 		createNew(): string {
 			const newMnemonic = generateMnemonic(english);
 			inner = buildInner(newMnemonic);
+			warmUp(inner);
 			mnemonic = newMnemonic;
 			selectedAddress = null; // Reset selection, first account will be used
 			save();
@@ -256,6 +282,7 @@ export function createBurnerWalletProvider(
 			// kept signing, and the two only agreed again after a reload.
 			const nextInner = buildInner(newMnemonic);
 			inner = nextInner;
+			warmUp(inner);
 			mnemonic = newMnemonic;
 			selectedAddress = null; // Reset selection
 			save();
@@ -274,6 +301,7 @@ export function createBurnerWalletProvider(
 			selectedAddress = null;
 			save();
 			inner = buildInner(null);
+			warmUp(inner);
 			emitAccountsChanged();
 		},
 
@@ -383,8 +411,9 @@ export function createBurnerWalletProvider(
 	}
 
 	// Emit connect event asynchronously. The ask it makes is the one every later
-	// `eth_chainId` is answered from.
+	// `eth_chainId` is answered from, and the one `warmUp` waits for.
 	setTimeout(() => {
+		warmUp(inner);
 		nodeChainId()
 			.then((chainId: EIP1193ChainId) => {
 				emit('connect', {chainId});

@@ -165,6 +165,8 @@ Pass `autoApproves: false` only if you announce a provider that does ask the use
 
 Its chain id is asked of the node ONCE, at creation, and every later `eth_chainId` (and the chain check in those two methods) is answered from memory. A local dev chain serves one request at a time, so forwarding each `eth_chainId` made the answer wait behind any heavy read in progress, long enough for an app that bounds it (such as `@etherplay/connect`, 5 s) to give up on a healthy wallet. A failed ask is not remembered, so a node that was not up yet is asked again by the next request.
 
+With `impersonateAddresses`, the impersonation requests the first account request makes are sent at load instead, once the node has answered that chain id ask, so an app's `eth_accounts` does not queue behind a busy node either. Not before the node answers: a failed impersonation is remembered for the life of the provider. A wallet created by the first connect (no mnemonic stored yet) still impersonates inside that connect.
+
 ## Account derivation
 
 Accounts are derived from one mnemonic at **`m/44'/60'/0'/0/{index}`**, exported as `ACCOUNT_DERIVATION_PATH`. That is the path `anvil`, `hardhat node` and MetaMask use, so pointing this wallet at a dev node started with the same mnemonic gives you the same list of addresses in the same order, and the mnemonic imports into any other tool unchanged.
