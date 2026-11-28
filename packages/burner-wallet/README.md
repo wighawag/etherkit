@@ -158,14 +158,14 @@ Pass `autoApproves: false` only if you announce a provider that does ask the use
 
 | Event | When |
 |-------|------|
-| `connect` | Once, shortly after creation, carrying the node's `chainId`. Registering a listener synchronously after the call is soon enough |
+| `connect` | Once, when the node first answers its chain id (normally just after creation), carrying the node's `chainId`. Registering a listener synchronously after the call is soon enough |
 | `accountsChanged` | On `createNew`, `importMnemonic`, `selectAccount` and `clearAll` |
 
 `chainChanged`, `disconnect` and `message` can be subscribed to, because connectors subscribe to them unconditionally, but this wallet never emits them: it is bound to one node for its lifetime, and a burner that has lost its node has lost its chain rather than changed it. For the same reason it answers `wallet_switchEthereumChain` and `wallet_addEthereumChain` itself: `null` for its node's chain, and an error for any other (4902 for a switch, 4200 for an add), rather than forwarding them to a node that does not know them.
 
-Its chain id is asked of the node ONCE, at creation, and every later `eth_chainId` (and the chain check in those two methods) is answered from memory. A local dev chain serves one request at a time, so forwarding each `eth_chainId` made the answer wait behind any heavy read in progress, long enough for an app that bounds it (such as `@etherplay/connect`, 5 s) to give up on a healthy wallet. A failed ask is not remembered, so a node that was not up yet is asked again by the next request.
+Its chain id is asked of the node at creation, and once the node has answered, every later `eth_chainId` (and the chain check in those two methods) is answered from memory. A local dev chain serves one request at a time, so forwarding each `eth_chainId` made the answer wait behind any heavy read in progress, long enough for an app that bounds it (such as `@etherplay/connect`, 5 s) to give up on a healthy wallet. Only an answer is remembered: until the node has answered, each request asks again and takes the first answer, so a first ask that is lost or held (a chain still booting) does not hold every later request with it, and a node that was not up yet is asked again.
 
-With `impersonateAddresses`, the impersonation requests the first account request makes are sent at load instead, once the node has answered that chain id ask, so an app's `eth_accounts` does not queue behind a busy node either. Not before the node answers: a failed impersonation is remembered for the life of the provider. Impersonation is state on the node, so an address it accepted is not asked again when the wallet's accounts are rebuilt (a wallet created by the first connect, `createNew`, `importMnemonic`, `clearAll`).
+With `impersonateAddresses`, the impersonation requests the first account request makes are sent at load instead, once the node has first answered its chain id, so an app's `eth_accounts` does not queue behind a busy node either. Not before the node answers: a failed impersonation is remembered for the life of the provider. Impersonation is state on the node, so an address it accepted is not asked again when the wallet's accounts are rebuilt (a wallet created by the first connect, `createNew`, `importMnemonic`, `clearAll`).
 
 ## Account derivation
 
