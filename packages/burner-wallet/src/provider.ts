@@ -200,7 +200,7 @@ export function createBurnerWalletProvider(
 
 	// ==================== Chain Id ====================
 	/**
-	 * The node's chain id, asked ONCE and answered from memory afterwards.
+	 * The node's chain id, answered from memory once the node has answered it.
 	 *
 	 * The burner is bound to one node (see wallet_switchEthereumChain below), so
 	 * its chain id cannot change under it. Forwarding every `eth_chainId` to the
@@ -211,24 +211,51 @@ export function createBurnerWalletProvider(
 	 * perfectly fine.
 	 *
 	 * Started at creation, so the answer is usually in memory before anyone
-	 * asks. A FAILED ask is forgotten rather than cached, so a node that was not
-	 * up yet is asked again by the next request instead of failing forever.
+	 * asks. Only an ANSWER is remembered. Until there is one, every request asks
+	 * the node again and takes whichever ask answers first, its own or an
+	 * earlier one: a first ask that is lost or held (a chain still booting
+	 * answers its first reads late) must not hold every later request with it,
+	 * and a failed ask is never cached, so a node that was not up yet is asked
+	 * again by the next request.
 	 */
 	const chainIdClient = createCurriedJSONRPC<CoreMethods>(nodeURL);
-	let chainIdPromise: Promise<EIP1193ChainId> | undefined;
+	let knownChainId: EIP1193ChainId | undefined;
+	let firstAnswer: Promise<EIP1193ChainId> | undefined;
+	/**
+	 * Settles with the node's FIRST answer, from whichever ask gives it, and
+	 * never rejects. The 'connect' event and `warmUp` wait on this rather than
+	 * on the creation-time ask, so a creation ask that is lost does not cost
+	 * them their turn once a later one answers.
+	 */
+	let markAnswered: (chainId: EIP1193ChainId) => void = () => {};
+	const answered = new Promise<EIP1193ChainId>((resolve) => {
+		markAnswered = resolve;
+	});
 	function nodeChainId(): Promise<EIP1193ChainId> {
-		if (!chainIdPromise) {
-			const asked: Promise<EIP1193ChainId> = chainIdClient
-				.request({method: 'eth_chainId'})
-				.catch((error: unknown) => {
-					if (chainIdPromise === asked) {
-						chainIdPromise = undefined;
-					}
-					throw error;
-				});
-			chainIdPromise = asked;
+		if (knownChainId !== undefined) {
+			return Promise.resolve(knownChainId);
 		}
-		return chainIdPromise;
+		const ask = chainIdClient
+			.request({method: 'eth_chainId'})
+			.then((chainId: EIP1193ChainId) => {
+				knownChainId ??= chainId;
+				markAnswered(knownChainId);
+				return knownChainId;
+			});
+		const answer: Promise<EIP1193ChainId> = firstAnswer
+			? Promise.any([firstAnswer, ask]).catch((error: unknown) => {
+					// Both failed: report this request's own failure.
+					const errors = (error as {errors?: unknown[]}).errors;
+					throw errors ? errors[errors.length - 1] : error;
+				})
+			: ask;
+		firstAnswer = answer;
+		answer.catch(() => {
+			if (firstAnswer === answer) {
+				firstAnswer = undefined;
+			}
+		});
+		return answer;
 	}
 
 	/**
@@ -250,9 +277,12 @@ export function createBurnerWalletProvider(
 	 * Once, at load: a later inner (a new or imported wallet) finds the
 	 * addresses in `impersonatedOnNode` and asks the node nothing.
 	 */
-	function warmUp(target: EIP1193AccountsProvider): void {
+	function warmUp(
+		target: EIP1193AccountsProvider,
+		nodeAnswered: Promise<EIP1193ChainId>,
+	): void {
 		if (!impersonateAddresses || impersonateAddresses.length === 0) return;
-		nodeChainId()
+		nodeAnswered
 			.then(() => target.request({method: 'eth_accounts'}))
 			.catch(() => {
 				// The node is not answering: the app's own request does the setup.
@@ -427,17 +457,17 @@ export function createBurnerWalletProvider(
 		inner = buildInner(mnemonic);
 	}
 
-	// Emit connect event asynchronously. The ask it makes is the one every later
-	// `eth_chainId` is answered from, and the one `warmUp` waits for.
+	// Ask the node at creation, so the answer is usually in memory before anyone
+	// asks. 'connect' and the impersonation warm-up wait for the node's first
+	// answer, from this ask or a later one (see `answered`).
 	setTimeout(() => {
-		warmUp(inner);
-		nodeChainId()
-			.then((chainId: EIP1193ChainId) => {
-				emit('connect', {chainId});
-			})
-			.catch(() => {
-				// Connection failed silently
-			});
+		nodeChainId().catch(() => {
+			// Not up yet: the next request asks again.
+		});
+		warmUp(inner, answered);
+		answered.then((chainId: EIP1193ChainId) => {
+			emit('connect', {chainId});
+		});
 	}, 0);
 
 	return {

@@ -127,6 +127,103 @@ describe('eth_chainId is answered from memory', () => {
 		expect(serial.calls.filter((m) => m === 'eth_chainId')).toHaveLength(1);
 	});
 
+	it('does not let a held first ask hold every later request', async () => {
+		// A chain still booting answers its first reads late; a request made
+		// after it must not wait for that one. Until the node has answered,
+		// each request asks again, and the first answer is the one remembered.
+		const calls: string[] = [];
+		let releaseFirst: () => void = () => {};
+		let first = true;
+		const node = {
+			request(args: {method: string}): Promise<unknown> {
+				calls.push(args.method);
+				if (args.method !== 'eth_chainId') {
+					return Promise.reject(new Error(`unexpected ${args.method}`));
+				}
+				if (first) {
+					first = false;
+					return new Promise((resolve) => {
+						releaseFirst = () => resolve('0x7a69');
+					});
+				}
+				return Promise.resolve('0x7a69');
+			},
+		};
+		const {provider} = createBurnerWalletProvider({nodeURL: node});
+		await vi.waitFor(() => expect(calls).toEqual(['eth_chainId']));
+
+		expect(await within(provider.request({method: 'eth_chainId'}), 50)).toBe(
+			'0x7a69',
+		);
+		// Remembered now: no further asks.
+		expect(await provider.request({method: 'eth_chainId'})).toBe('0x7a69');
+		expect(calls).toEqual(['eth_chainId', 'eth_chainId']);
+		releaseFirst();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	});
+
+	it('connects on the first answer, even when the creation ask is lost', async () => {
+		let first = true;
+		const node = {
+			request(): Promise<unknown> {
+				if (first) {
+					first = false;
+					return new Promise(() => {}); // never answers
+				}
+				return Promise.resolve('0x7a69');
+			},
+		};
+		const {provider} = createBurnerWalletProvider({nodeURL: node});
+		const listener = vi.fn();
+		provider.on('connect', listener);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(listener).not.toHaveBeenCalled();
+
+		expect(await provider.request({method: 'eth_chainId'})).toBe('0x7a69');
+		await vi.waitFor(() =>
+			expect(listener).toHaveBeenCalledWith({chainId: '0x7a69'}),
+		);
+	});
+
+	it('answers from a held earlier ask when its own ask fails', async () => {
+		// A later failure must not reject a request an earlier ask can still
+		// answer.
+		const answers: Array<(v: unknown) => void> = [];
+		let n = 0;
+		const node = {
+			request(): Promise<unknown> {
+				n++;
+				if (n === 1) return new Promise((resolve) => answers.push(resolve));
+				return Promise.reject(new Error('flaky'));
+			},
+		};
+		const {provider} = createBurnerWalletProvider({nodeURL: node});
+		await vi.waitFor(() => expect(n).toBe(1));
+		const pending = provider.request({method: 'eth_chainId'});
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		answers[0]('0x7a69');
+		expect(await pending).toBe('0x7a69');
+	});
+
+	it("reports the request's own error when every ask fails, and asks fresh next time", async () => {
+		let n = 0;
+		const node = {
+			request(): Promise<unknown> {
+				n++;
+				if (n <= 2) return Promise.reject(new Error(`fail ${n}`));
+				return Promise.resolve('0x7a69');
+			},
+		};
+		const {provider} = createBurnerWalletProvider({nodeURL: node});
+		await vi.waitFor(() => expect(n).toBe(1));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await expect(provider.request({method: 'eth_chainId'})).rejects.toThrow(
+			'fail 2',
+		);
+		expect(await provider.request({method: 'eth_chainId'})).toBe('0x7a69');
+		expect(n).toBe(3);
+	});
+
 	it('emits connect with the same chain id, from the same single ask', async () => {
 		const serial = createSerialNode('0x539');
 		const {provider} = createBurnerWalletProvider({nodeURL: serial.node});
