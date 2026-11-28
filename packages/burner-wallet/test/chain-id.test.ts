@@ -239,6 +239,38 @@ describe('the impersonation setup runs at load, not inside connect', () => {
 		);
 	});
 
+	it('a first connect (no wallet yet) does not impersonate again, nor wait for the node', async () => {
+		// The wallet is created BY the connect, so its signing provider is new;
+		// impersonation is node state, already done at load, and is not redone.
+		const serial = createSerialNode();
+		const {provider, walletManager} = createBurnerWalletProvider({
+			nodeURL: serial.node,
+			impersonateAddresses: [IMPERSONATED],
+		});
+		await vi.waitFor(() =>
+			expect(serial.calls).toContain('hardhat_impersonateAccount'),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const busy = serial.hold();
+		const accounts = await within(
+			provider.request({method: 'eth_requestAccounts'}) as Promise<string[]>,
+			50,
+		);
+		expect(accounts).not.toBe('pending');
+		expect((accounts as string[]).map((a) => a.toLowerCase())).toContain(
+			IMPERSONATED.toLowerCase(),
+		);
+		serial.release();
+		await busy;
+
+		walletManager.importMnemonic(TEST_MNEMONIC);
+		await provider.request({method: 'eth_accounts'});
+		expect(
+			serial.calls.filter((m) => m === 'hardhat_impersonateAccount'),
+		).toHaveLength(1);
+	});
+
 	it('does nothing at load without impersonation', async () => {
 		const serial = createSerialNode();
 		createBurnerWalletProvider({nodeURL: serial.node});

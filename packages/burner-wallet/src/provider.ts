@@ -140,6 +140,18 @@ export function createBurnerWalletProvider(
 	 * alternative - assign, then build, then save - leaves a rejected mnemonic in
 	 * `walletManager.get()` while storage and signing still use the old one.
 	 */
+	/**
+	 * Addresses the node has ACCEPTED an impersonation for, shared by every inner
+	 * provider this wallet builds.
+	 *
+	 * Impersonation is state on the node, not on the signing provider, so an
+	 * inner rebuilt by `createNew`, `importMnemonic` or `clearAll` does not need
+	 * to ask again. Asking again is what put those requests inside an app's
+	 * connect, behind whatever the node was busy with. Only successes are kept:
+	 * a failure is asked again by the next inner.
+	 */
+	const impersonatedOnNode = new Set<string>();
+
 	function buildInner(forMnemonic: string | null): EIP1193AccountsProvider {
 		// A URL it fetches, or the node object, whose `.request` it calls. Typed
 		// with eip-1193's core methods, the ones every node serves: since
@@ -162,6 +174,10 @@ export function createBurnerWalletProvider(
 			providerOptions.impersonate = {
 				impersonator: {
 					impersonateAccount: async (params: {address: Hex}) => {
+						// Already impersonated on this node by an earlier inner: see
+						// `impersonatedOnNode`.
+						const key = params.address.toLowerCase();
+						if (impersonatedOnNode.has(key)) return;
 						// Not in any eip-1193 table the client is typed with: the untyped escape hatch.
 						await (
 							rpcProvider as unknown as EIP1193GenericRequestProvider
@@ -169,6 +185,7 @@ export function createBurnerWalletProvider(
 							method: 'hardhat_impersonateAccount',
 							params: [params.address],
 						});
+						impersonatedOnNode.add(key);
 					},
 				},
 				mode: 'list',
@@ -229,6 +246,9 @@ export function createBurnerWalletProvider(
 	 * impersonation for the life of the provider: warming up against a node
 	 * that is not up yet would lose the impersonated accounts until a reload,
 	 * where waiting for the app's first request would not.
+	 *
+	 * Once, at load: a later inner (a new or imported wallet) finds the
+	 * addresses in `impersonatedOnNode` and asks the node nothing.
 	 */
 	function warmUp(target: EIP1193AccountsProvider): void {
 		if (!impersonateAddresses || impersonateAddresses.length === 0) return;
@@ -265,7 +285,6 @@ export function createBurnerWalletProvider(
 		createNew(): string {
 			const newMnemonic = generateMnemonic(english);
 			inner = buildInner(newMnemonic);
-			warmUp(inner);
 			mnemonic = newMnemonic;
 			selectedAddress = null; // Reset selection, first account will be used
 			save();
@@ -282,7 +301,6 @@ export function createBurnerWalletProvider(
 			// kept signing, and the two only agreed again after a reload.
 			const nextInner = buildInner(newMnemonic);
 			inner = nextInner;
-			warmUp(inner);
 			mnemonic = newMnemonic;
 			selectedAddress = null; // Reset selection
 			save();
@@ -301,7 +319,6 @@ export function createBurnerWalletProvider(
 			selectedAddress = null;
 			save();
 			inner = buildInner(null);
-			warmUp(inner);
 			emitAccountsChanged();
 		},
 
