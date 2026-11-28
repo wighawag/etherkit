@@ -140,6 +140,18 @@ export function createBurnerWalletProvider(
 	 * alternative - assign, then build, then save - leaves a rejected mnemonic in
 	 * `walletManager.get()` while storage and signing still use the old one.
 	 */
+	/**
+	 * Addresses the node has ACCEPTED an impersonation for, shared by every inner
+	 * provider this wallet builds.
+	 *
+	 * Impersonation is state on the node, not on the signing provider, so an
+	 * inner rebuilt by `createNew`, `importMnemonic` or `clearAll` does not need
+	 * to ask again. Asking again is what put those requests inside an app's
+	 * connect, behind whatever the node was busy with. Only successes are kept:
+	 * a failure is asked again by the next inner.
+	 */
+	const impersonatedOnNode = new Set<string>();
+
 	function buildInner(forMnemonic: string | null): EIP1193AccountsProvider {
 		// A URL it fetches, or the node object, whose `.request` it calls. Typed
 		// with eip-1193's core methods, the ones every node serves: since
@@ -162,6 +174,10 @@ export function createBurnerWalletProvider(
 			providerOptions.impersonate = {
 				impersonator: {
 					impersonateAccount: async (params: {address: Hex}) => {
+						// Already impersonated on this node by an earlier inner: see
+						// `impersonatedOnNode`.
+						const key = params.address.toLowerCase();
+						if (impersonatedOnNode.has(key)) return;
 						// Not in any eip-1193 table the client is typed with: the untyped escape hatch.
 						await (
 							rpcProvider as unknown as EIP1193GenericRequestProvider
@@ -169,6 +185,7 @@ export function createBurnerWalletProvider(
 							method: 'hardhat_impersonateAccount',
 							params: [params.address],
 						});
+						impersonatedOnNode.add(key);
 					},
 				},
 				mode: 'list',
@@ -180,6 +197,67 @@ export function createBurnerWalletProvider(
 	}
 
 	let inner = buildInner(mnemonic);
+
+	// ==================== Chain Id ====================
+	/**
+	 * The node's chain id, asked ONCE and answered from memory afterwards.
+	 *
+	 * The burner is bound to one node (see wallet_switchEthereumChain below), so
+	 * its chain id cannot change under it. Forwarding every `eth_chainId` to the
+	 * node made the wallet only as fast as the node's queue: a local dev chain
+	 * serves one request at a time, so while a heavy `eth_call` ran (several
+	 * seconds) `eth_chainId` waited behind it, and an app that bounds that answer
+	 * (@etherplay/connect gives it 5 s) failed to connect to a wallet that was
+	 * perfectly fine.
+	 *
+	 * Started at creation, so the answer is usually in memory before anyone
+	 * asks. A FAILED ask is forgotten rather than cached, so a node that was not
+	 * up yet is asked again by the next request instead of failing forever.
+	 */
+	const chainIdClient = createCurriedJSONRPC<CoreMethods>(nodeURL);
+	let chainIdPromise: Promise<EIP1193ChainId> | undefined;
+	function nodeChainId(): Promise<EIP1193ChainId> {
+		if (!chainIdPromise) {
+			const asked: Promise<EIP1193ChainId> = chainIdClient
+				.request({method: 'eth_chainId'})
+				.catch((error: unknown) => {
+					if (chainIdPromise === asked) {
+						chainIdPromise = undefined;
+					}
+					throw error;
+				});
+			chainIdPromise = asked;
+		}
+		return chainIdPromise;
+	}
+
+	/**
+	 * Run the signing provider's one-time setup NOW, rather than inside the
+	 * first `eth_accounts` an app sends.
+	 *
+	 * With `impersonateAddresses`, the wrapper's first account request asks the
+	 * node to impersonate each listed address, and waits for it. Left to the
+	 * app's connect, that request queued behind whatever the node was doing (a
+	 * dev chain serves one request at a time), exactly as `eth_chainId` did.
+	 * Done here it runs at page load, before any heavy read, and the app's
+	 * `eth_accounts` finds it settled.
+	 *
+	 * ONLY ONCE THE NODE HAS ANSWERED, because the wrapper remembers a failed
+	 * impersonation for the life of the provider: warming up against a node
+	 * that is not up yet would lose the impersonated accounts until a reload,
+	 * where waiting for the app's first request would not.
+	 *
+	 * Once, at load: a later inner (a new or imported wallet) finds the
+	 * addresses in `impersonatedOnNode` and asks the node nothing.
+	 */
+	function warmUp(target: EIP1193AccountsProvider): void {
+		if (!impersonateAddresses || impersonateAddresses.length === 0) return;
+		nodeChainId()
+			.then(() => target.request({method: 'eth_accounts'}))
+			.catch(() => {
+				// The node is not answering: the app's own request does the setup.
+			});
+	}
 
 	// ==================== Address Ordering ====================
 	/**
@@ -297,9 +375,7 @@ export function createBurnerWalletProvider(
 						`${args.method} expects [{chainId: <0x-prefixed hex>}], got ${JSON.stringify(args.params)}`,
 					);
 				}
-				const current = await forward().request<string>({
-					method: 'eth_chainId',
-				});
+				const current = await nodeChainId();
 				if (sameChain(requested, current)) {
 					return null; // EIP-3326 / EIP-3085: success is `null`
 				}
@@ -316,6 +392,11 @@ export function createBurnerWalletProvider(
 							4200,
 							`The burner wallet cannot add chain "${requested}": it is bound to its node, on chain ${current}`,
 						);
+			}
+
+			// From memory after the first answer: see `nodeChainId`.
+			if (args.method === 'eth_chainId') {
+				return nodeChainId();
 			}
 
 			// All other methods delegate to inner provider
@@ -346,10 +427,11 @@ export function createBurnerWalletProvider(
 		inner = buildInner(mnemonic);
 	}
 
-	// Emit connect event asynchronously
+	// Emit connect event asynchronously. The ask it makes is the one every later
+	// `eth_chainId` is answered from, and the one `warmUp` waits for.
 	setTimeout(() => {
-		provider
-			.request({method: 'eth_chainId'})
+		warmUp(inner);
+		nodeChainId()
 			.then((chainId: EIP1193ChainId) => {
 				emit('connect', {chainId});
 			})
