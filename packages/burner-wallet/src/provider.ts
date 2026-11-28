@@ -181,6 +181,39 @@ export function createBurnerWalletProvider(
 
 	let inner = buildInner(mnemonic);
 
+	// ==================== Chain Id ====================
+	/**
+	 * The node's chain id, asked ONCE and answered from memory afterwards.
+	 *
+	 * The burner is bound to one node (see wallet_switchEthereumChain below), so
+	 * its chain id cannot change under it. Forwarding every `eth_chainId` to the
+	 * node made the wallet only as fast as the node's queue: a local dev chain
+	 * serves one request at a time, so while a heavy `eth_call` ran (several
+	 * seconds) `eth_chainId` waited behind it, and an app that bounds that answer
+	 * (@etherplay/connect gives it 5 s) failed to connect to a wallet that was
+	 * perfectly fine.
+	 *
+	 * Started at creation, so the answer is usually in memory before anyone
+	 * asks. A FAILED ask is forgotten rather than cached, so a node that was not
+	 * up yet is asked again by the next request instead of failing forever.
+	 */
+	const chainIdClient = createCurriedJSONRPC<CoreMethods>(nodeURL);
+	let chainIdPromise: Promise<EIP1193ChainId> | undefined;
+	function nodeChainId(): Promise<EIP1193ChainId> {
+		if (!chainIdPromise) {
+			const asked: Promise<EIP1193ChainId> = chainIdClient
+				.request({method: 'eth_chainId'})
+				.catch((error: unknown) => {
+					if (chainIdPromise === asked) {
+						chainIdPromise = undefined;
+					}
+					throw error;
+				});
+			chainIdPromise = asked;
+		}
+		return chainIdPromise;
+	}
+
 	// ==================== Address Ordering ====================
 	/**
 	 * Reorder addresses so selectedAddress is first.
@@ -297,9 +330,7 @@ export function createBurnerWalletProvider(
 						`${args.method} expects [{chainId: <0x-prefixed hex>}], got ${JSON.stringify(args.params)}`,
 					);
 				}
-				const current = await forward().request<string>({
-					method: 'eth_chainId',
-				});
+				const current = await nodeChainId();
 				if (sameChain(requested, current)) {
 					return null; // EIP-3326 / EIP-3085: success is `null`
 				}
@@ -316,6 +347,11 @@ export function createBurnerWalletProvider(
 							4200,
 							`The burner wallet cannot add chain "${requested}": it is bound to its node, on chain ${current}`,
 						);
+			}
+
+			// From memory after the first answer: see `nodeChainId`.
+			if (args.method === 'eth_chainId') {
+				return nodeChainId();
 			}
 
 			// All other methods delegate to inner provider
@@ -346,10 +382,10 @@ export function createBurnerWalletProvider(
 		inner = buildInner(mnemonic);
 	}
 
-	// Emit connect event asynchronously
+	// Emit connect event asynchronously. The ask it makes is the one every later
+	// `eth_chainId` is answered from.
 	setTimeout(() => {
-		provider
-			.request({method: 'eth_chainId'})
+		nodeChainId()
 			.then((chainId: EIP1193ChainId) => {
 				emit('connect', {chainId});
 			})
